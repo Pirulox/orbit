@@ -1,14 +1,14 @@
 # 0001 — Agent Coordination Model
 
-- **Status:** Proposed. Nothing here is approved or implemented.
-- **Date:** 2026-12-16
+- **Status:** Accepted (D1–D5). Not implemented yet.
+- **Date:** 2026-12-16 (proposed and accepted)
 - **Decision owner:** project owner
 
 ## 1. Summary
 
-This document proposes how ORBIT lets several agents work at once without duplicating tasks or corrupting shared resources. Five decisions are needed:
+This document defines how ORBIT lets several agents work at once without duplicating tasks or corrupting shared resources. It rests on five decisions:
 
-| # | Question | Recommendation |
+| # | Question | Decision |
 |---|---|---|
 | D1 | Who owns a task? | Workers claim tasks under a time-limited lease |
 | D2 | How are shared resources protected? | Tasks declare resources; locks are acquired all at once |
@@ -59,7 +59,7 @@ The central idea: **agents are not trusted to coordinate themselves.** An agent 
 | **B. Workers claim tasks under a lease** | Simple; natural load balancing; dead owners expire | Recovery waits for expiry; needs fencing |
 | C. Agents negotiate among themselves | Flexible | Not deterministic; hard to test; depends on model behaviour |
 
-**Recommendation: B.** The orchestrator still decides *what* exists and which agents are eligible; workers only decide *when* to take it.
+**Decision: B.** The orchestrator still decides *what* exists and which agents are eligible; workers only decide *when* to take it.
 
 A lease alone is not enough. A paused worker can wake up after its lease expired and continue as if it were the owner. Each claim therefore increments the fencing token, and the Tool Runtime checks token and lease before every call.
 
@@ -73,7 +73,7 @@ To limit duplicates, task creation accepts an optional `dedup_key`, unique among
 | B. Optimistic: detect conflicts on write | High parallelism | Wastes expensive model work; needs versioned resources |
 | C. Isolated copies, merged afterwards | Very parallel; suits code | Merging is hard; not every resource can be copied |
 
-**Recommendation: A first**, with C as a likely later addition for Git repositories.
+**Decision: A first**, with C as a likely later addition for Git repositories.
 
 Rules:
 
@@ -95,7 +95,7 @@ That last rule prevents deadlock, but has a cost: other tasks may see partially 
 | **B. Journal of completed steps** | Saves work; also gives an audit trail | Agent state must be serializable |
 | C. Deterministic replay (Temporal style) | Powerful and proven | Constrains how agents are written; larger effort or a heavy dependency |
 
-**Recommendation: B.** Each step is recorded as `started` before execution and `completed`, with its result, afterwards. A new attempt loads the completed steps and continues from there.
+**Decision: B.** Each step is recorded as `started` before execution and `completed`, with its result, afterwards. A new attempt loads the completed steps and continues from there.
 
 ### D4. Unknown outcomes
 
@@ -120,7 +120,7 @@ Tools that do not declare a class are treated as `unsafe`. While a task is in `n
 | **C. PostgreSQL** | Transactions across tasks, locks and journal; already in the proposed stack | Requires a running server |
 | D. Redis or a message broker | Fast queues | A second source of truth to keep consistent |
 
-**Recommendation: C.** A claim must change task, lease and locks atomically, and one database makes that straightforward. SQLite is the serious alternative if installation simplicity matters most.
+**Decision: C.** A claim must change task, lease and locks atomically, and one database makes that straightforward. SQLite is the serious alternative if installation simplicity matters most.
 
 ## 6. Task lifecycle
 
@@ -202,9 +202,10 @@ The model is ready to build on once automated tests show that:
 - A stale worker cannot start a call or record a result.
 - A task needing many resources eventually runs under constant load.
 
-## 10. Questions for the project owner
+## 10. Approval and open questions
 
-1. **Do you approve D1–D5?** D2 and D5 are the most expensive to change later.
-2. **First use case:** are the first agents mainly editing code? If so, isolated Git copies (D2, option C) should come earlier.
-3. **Installation:** is requiring PostgreSQL acceptable, or must ORBIT run with no external services?
-4. **Human review:** is stopping in `needs_review` acceptable, or must some deployments run fully unattended?
+The project owner approved D1–D5 on 2026-12-16. This includes requiring PostgreSQL (D5) and stopping in `needs_review` when an outcome is unknown (D4).
+
+Still open:
+
+- **First use case:** if the first agents mainly edit code, isolated Git copies (D2, option C) should come earlier. Until this is decided, they remain a possible later addition.
