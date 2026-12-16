@@ -196,7 +196,7 @@ class Session:
                 if inspect.iscoroutinefunction(tool.function):
                     result = await tool.function(call)
                 else:
-                    result = await _run_in_process(tool.function, call)
+                    result = await _run_in_process(tool.function, call, tool.timeout)
         except ToolError as failure:
             error = str(failure) or "unspecified error"
         except Exception as failure:
@@ -220,10 +220,14 @@ class Session:
         raise ToolError(error)
 
 
-async def _run_in_process(function: Callable[[ToolCall], Any], call: ToolCall) -> Any:
+async def _run_in_process(
+    function: Callable[[ToolCall], Any], call: ToolCall, timeout: timedelta
+) -> Any:
     receiver, sender = _processes.Pipe(duplex=False)
     process = _processes.Process(
-        target=_process_main, args=(sender, function, call), daemon=True
+        target=_process_main,
+        args=(sender, function, call, timeout.total_seconds()),
+        daemon=True,
     )
     try:
         process.start()
@@ -246,9 +250,12 @@ async def _run_in_process(function: Callable[[ToolCall], Any], call: ToolCall) -
 
 
 def _process_main(
-    sender: Connection, function: Callable[[ToolCall], Any], call: ToolCall
+    sender: Connection,
+    function: Callable[[ToolCall], Any],
+    call: ToolCall,
+    timeout: float,
 ) -> None:
-    threading.Thread(target=_exit_with_parent, daemon=True).start()
+    threading.Thread(target=_limit_lifetime, args=(timeout,), daemon=True).start()
     try:
         message = ("result", function(call))
     except ToolError as error:
@@ -262,8 +269,9 @@ def _process_main(
         sender.send(("tool_error", "the tool finished, but its result is not JSON"))
 
 
-def _exit_with_parent() -> None:
+def _limit_lifetime(timeout: float) -> None:
+    """Exit with the worker, or on timeout if a paused worker does not kill us."""
     parent = multiprocessing.parent_process()
     assert parent is not None
-    parent.join()
+    parent.join(timeout)
     os._exit(1)

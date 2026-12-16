@@ -25,11 +25,15 @@ _SCHEDULER_LOCK_ID = 7_024_801_002
 
 DEFAULT_LEASE = timedelta(seconds=60)
 DEFAULT_RESERVE_AFTER = timedelta(seconds=60)
+# Before the second attempt. It doubles with each one, up to the maximum.
+DEFAULT_RETRY_DELAY = timedelta(seconds=1)
+MAX_RETRY_DELAY = timedelta(minutes=5)
 
 # How long a lease outlives the timeout of a call, to stop it and record it.
 _CALL_MARGIN = timedelta(seconds=5)
 
 type LockMode = Literal["shared", "exclusive"]
+type ReviewDecision = Literal["happened", "not_happened", "fail"]
 type ToolClass = Literal["read_only", "idempotent", "unsafe"]
 
 _STEP_COLUMNS = """
@@ -44,14 +48,15 @@ _CLAIMABLE = """
 
 # Tasks that prevent task `t` from starting: those holding a conflicting lock,
 # and those with a conflicting reservation older than t's own wait. Ordering
-# reservations by age means that two tasks can never block each other.
+# reservations by age means that two tasks can never block each other. A task
+# being retried still has its locks, so nothing prevents it from starting.
 _BLOCKERS = """
     SELECT held.task_id
     FROM task_resources wanted
     JOIN resource_locks held
       ON resource_keys_overlap(wanted.resource_key, held.resource_key)
      AND 'exclusive' IN (wanted.mode, held.mode)
-    WHERE wanted.task_id = t.id
+    WHERE wanted.task_id = t.id AND held.task_id <> t.id
     UNION
     SELECT other.id
     FROM task_resources wanted
@@ -66,6 +71,7 @@ _BLOCKERS = """
       AND other.blocked_since <= %(now)s - %(reserve_after)s
       AND (t.blocked_since IS NULL
            OR (other.blocked_since, other.id) < (t.blocked_since, t.id))
+      AND NOT EXISTS (SELECT FROM resource_locks own WHERE own.task_id = t.id)
 """
 
 
@@ -87,6 +93,10 @@ class LeaseLostError(Exception):
 
 class ResourceNotLockedError(Exception):
     """A call needs a resource that its task did not declare."""
+
+
+class NotInReviewError(Exception):
+    """Only tasks in the needs_review state can be resolved."""
 
 
 class UnresolvedStepError(Exception):
@@ -142,10 +152,15 @@ class TaskStore:
     """
 
     def __init__(
-        self, conn: AsyncConnection, lease: timedelta, reserve_after: timedelta
+        self,
+        conn: AsyncConnection,
+        lease: timedelta,
+        reserve_after: timedelta,
+        retry_delay: timedelta,
     ) -> None:
         self._conn = conn
         self._lease = lease
+        self._retry_delay = retry_delay
         self._reserve_after = reserve_after
         self._mutex = asyncio.Lock()
 
@@ -157,6 +172,7 @@ class TaskStore:
         *,
         lease: timedelta = DEFAULT_LEASE,
         reserve_after: timedelta = DEFAULT_RESERVE_AFTER,
+        retry_delay: timedelta = DEFAULT_RETRY_DELAY,
     ) -> AsyncIterator["TaskStore"]:
         """Open a store.
 
@@ -167,11 +183,17 @@ class TaskStore:
             raise ValueError("lease must be positive")
         if reserve_after < timedelta(0):
             raise ValueError("reserve_after must not be negative")
+        if retry_delay < timedelta(0):
+            raise ValueError("retry_delay must not be negative")
         async with await AsyncConnection.connect(database_url, autocommit=True) as conn:
             # Each statement must see what was committed before it, in
             # particular while this transaction was waiting for the lock.
             await conn.set_isolation_level(IsolationLevel.READ_COMMITTED)
-            yield cls(conn, lease, reserve_after)
+            yield cls(conn, lease, reserve_after, retry_delay)
+
+    @property
+    def lease(self) -> timedelta:
+        return self._lease
 
     async def create(
         self,
@@ -281,8 +303,9 @@ class TaskStore:
     async def claim(self, worker_id: str, agent_types: Sequence[str]) -> Claim | None:
         """Take the next ready task for these agent types, if there is one.
 
-        Tasks whose resources are in use are skipped. Otherwise, reservations go
-        first, then higher priority, then the oldest task. The task's resources
+        Tasks whose resources are in use are skipped. Otherwise, retries that
+        still hold locks go first, then reservations, then higher priority, then
+        the oldest task. The task's resources
         are locked until it finishes.
         """
         if not worker_id:
@@ -323,6 +346,8 @@ class TaskStore:
                     SELECT t.id FROM tasks t
                     WHERE {_CLAIMABLE} AND NOT EXISTS ({_BLOCKERS})
                     ORDER BY
+                        EXISTS (SELECT FROM resource_locks own
+                                WHERE own.task_id = t.id) DESC,
                         CASE WHEN t.blocked_since <= %(now)s - %(reserve_after)s
                              THEN t.blocked_since END NULLS LAST,
                         t.priority DESC, t.created_at, t.id
@@ -337,7 +362,7 @@ class TaskStore:
             await self._conn.execute(
                 "INSERT INTO resource_locks (task_id, resource_key, mode)"
                 " SELECT task_id, resource_key, mode FROM task_resources"
-                " WHERE task_id = %s",
+                " WHERE task_id = %s ON CONFLICT DO NOTHING",
                 (rows[0][0],),
             )
             claim = Claim(*rows[0])
@@ -389,28 +414,113 @@ class TaskStore:
         """Fail the task permanently and cancel everything that depends on it."""
         async with self._scheduler_transaction():
             await self._finish(claim, "failed", reason, None)
-            cancel_reason = f"dependency {claim.task_id} failed"
-            cancelled = await self._fetch(
-                """
-                WITH RECURSIVE dependents AS (
-                    SELECT task_id FROM task_dependencies WHERE depends_on_id = %s
-                    UNION
-                    SELECT d.task_id FROM task_dependencies d
-                    JOIN dependents ON d.depends_on_id = dependents.task_id
-                )
-                UPDATE tasks
-                SET state = 'cancelled', state_reason = %s,
-                    finished_at = clock_timestamp()
-                WHERE state = 'pending' AND id IN (SELECT task_id FROM dependents)
-                RETURNING id
-                """,
-                (claim.task_id, cancel_reason),
+
+    async def retry(self, claim: Claim, reason: str) -> None:
+        """Give up this attempt. What happens next depends on its journal.
+
+        The task is queued again after a delay, fails if it has no attempts
+        left, or needs a review if it left effects in doubt.
+        """
+        async with self._scheduler_transaction():
+            await self._lock_owned_task(claim)
+            await self._end_attempt(claim.task_id, reason)
+
+    async def recover_expired(self) -> list[UUID]:
+        """End the attempts whose lease expired, as ``retry`` would.
+
+        Any worker can call this at any time.
+        """
+        async with self._scheduler_transaction():
+            rows = await self._fetch(
+                "SELECT id FROM tasks WHERE state = 'running'"
+                " AND lease_expires_at <= clock_timestamp()"
+                " ORDER BY id FOR UPDATE",
+                (),
             )
+            for (task_id,) in rows:
+                await self._end_attempt(task_id, "lease expired")
+            return [row[0] for row in rows]
+
+    async def cancel(self, task_id: UUID, reason: str = "cancelled") -> Task:
+        """Cancel a task and everything that depends on it.
+
+        A running worker loses its lease at once. If a call may have had
+        effects that were not recorded, the task needs a review first, and is
+        cancelled when it is resolved. Finished tasks are not changed.
+        """
+        async with self._scheduler_transaction():
+            # Waits for any call that is being started or recorded.
+            await self._fetch("SELECT FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
+            task = await self._get(task_id)
+            if task.finished_at is not None:
+                return task
+            await self._conn.execute(
+                "UPDATE tasks SET cancel_requested = true WHERE id = %s", (task_id,)
+            )
+            if await self._effects_in_doubt(task_id):
+                if task.state != "needs_review":
+                    await self._send_to_review(task_id, reason)
+            else:
+                await self._close(task_id, "cancelled", reason)
+            return await self._get(task_id)
+
+    async def resolve_review(
+        self,
+        task_id: UUID,
+        decision: ReviewDecision,
+        *,
+        result: Any = None,
+        note: str = "",
+    ) -> Task:
+        """Record what a person found out about a call with unknown outcome.
+
+        - "happened": it took effect. The agent continues with ``result``.
+        - "not_happened": it did not. The agent sees a failed call, and can
+          try again.
+        - "fail": give up. The task fails and releases its resources.
+        """
+        if decision not in ("happened", "not_happened", "fail"):
+            raise ValueError(f"invalid decision: {decision!r}")
+        async with self._scheduler_transaction():
+            rows = await self._fetch(
+                "SELECT state, cancel_requested FROM tasks WHERE id = %s", (task_id,)
+            )
+            if not rows:
+                raise UnknownTaskError(f"task {task_id} does not exist")
+            [(state, cancel_requested)] = rows
+            if state != "needs_review":
+                raise NotInReviewError(f"task {task_id} is {state}")
             await self._record(
-                [row[0] for row in cancelled],
-                "task.cancelled",
-                {"reason": cancel_reason},
+                [task_id], "task.reviewed", {"decision": decision, "note": note}
             )
+            if decision == "fail":
+                await self._close(task_id, "failed", note or "rejected in review")
+                return await self._get(task_id)
+
+            happened = decision == "happened"
+            await self._conn.execute(
+                "UPDATE steps SET status = 'completed', result = %s, error = %s,"
+                " completed_at = clock_timestamp()"
+                " WHERE task_id = %s AND status = 'started'",
+                (
+                    Jsonb(result) if happened and result is not None else None,
+                    None if happened else "a review found that it did not take effect",
+                    task_id,
+                ),
+            )
+            if cancel_requested:
+                await self._close(task_id, "cancelled", "cancelled after review")
+            else:
+                # A person decided to continue, so allow at least one attempt.
+                await self._conn.execute(
+                    "UPDATE tasks SET state = 'ready', state_reason = NULL,"
+                    " available_at = clock_timestamp(),"
+                    " max_attempts = greatest(max_attempts, attempts + 1)"
+                    " WHERE id = %s",
+                    (task_id,),
+                )
+                await self._record([task_id], "task.ready", {})
+            return await self._get(task_id)
 
     async def steps(self, task_id: UUID) -> list[Step]:
         async with (
@@ -571,42 +681,100 @@ class TaskStore:
     async def _finish(
         self, claim: Claim, state: str, reason: str | None, result: Any
     ) -> None:
-        rows = await self._fetch(
-            """
-            UPDATE tasks
-            SET state = %s, state_reason = %s, result = %s,
-                finished_at = clock_timestamp(),
-                lease_owner = NULL, lease_expires_at = NULL
-            WHERE id = %s AND fencing_token = %s AND state = 'running'
-              AND lease_expires_at > clock_timestamp()
-            RETURNING id
-            """,
-            (
-                state,
-                reason,
-                None if result is None else Jsonb(result),
-                claim.task_id,
-                claim.fencing_token,
-            ),
-        )
-        if not rows:
-            raise _lease_lost(claim)
-        # Its resources may be in an inconsistent state: keep them locked.
-        if await self._fetch(
-            "SELECT FROM steps WHERE task_id = %s AND status = 'started'"
-            " AND tool_class <> 'read_only'",
-            (claim.task_id,),
-        ):
+        await self._lock_owned_task(claim)
+        if await self._effects_in_doubt(claim.task_id):
             raise UnresolvedStepError(
                 f"task {claim.task_id} has a call without a recorded result"
             )
-        await self._conn.execute(
-            "DELETE FROM resource_locks WHERE task_id = %s", (claim.task_id,)
+        await self._close(claim.task_id, state, reason, result)
+
+    async def _effects_in_doubt(self, task_id: UUID, *, unsafe_only: bool = False) -> bool:
+        """Whether a call may have left resources in an inconsistent state."""
+        classes = ["unsafe"] if unsafe_only else ["unsafe", "idempotent"]
+        return bool(
+            await self._fetch(
+                "SELECT FROM steps WHERE task_id = %s AND status = 'started'"
+                " AND tool_class = ANY(%s)",
+                (task_id, classes),
+            )
         )
-        payload: dict[str, Any] = {"fencing_token": claim.fencing_token}
-        if reason is not None:
-            payload["reason"] = reason
-        await self._record([claim.task_id], f"task.{state}", payload)
+
+    async def _end_attempt(self, task_id: UUID, reason: str) -> None:
+        [(attempts, max_attempts)] = await self._fetch(
+            "SELECT attempts, max_attempts FROM tasks WHERE id = %s", (task_id,)
+        )
+        if await self._effects_in_doubt(task_id, unsafe_only=True):
+            await self._send_to_review(task_id, reason)
+        elif attempts < max_attempts:
+            # It keeps its locks: if others changed its resources now, the
+            # results in its journal would no longer be true.
+            delay = min(self._retry_delay * 2 ** min(attempts - 1, 30), MAX_RETRY_DELAY)
+            await self._conn.execute(
+                "UPDATE tasks SET state = 'ready', state_reason = %s,"
+                " lease_owner = NULL, lease_expires_at = NULL,"
+                " available_at = clock_timestamp() + %s WHERE id = %s",
+                (reason, delay, task_id),
+            )
+            await self._record(
+                [task_id], "task.retried", {"reason": reason, "attempt": attempts}
+            )
+        elif await self._effects_in_doubt(task_id):
+            await self._send_to_review(task_id, f"no attempts left: {reason}")
+        else:
+            await self._close(task_id, "failed", f"no attempts left: {reason}")
+
+    async def _send_to_review(self, task_id: UUID, reason: str) -> None:
+        """Stop the task, keeping its locks, until a person decides."""
+        await self._conn.execute(
+            "UPDATE tasks SET state = 'needs_review', state_reason = %s,"
+            " blocked_since = NULL, lease_owner = NULL, lease_expires_at = NULL"
+            " WHERE id = %s",
+            (reason, task_id),
+        )
+        await self._record([task_id], "task.needs_review", {"reason": reason})
+
+    async def _close(
+        self, task_id: UUID, state: str, reason: str | None, result: Any = None
+    ) -> None:
+        """Move a task to a final state. Unless it succeeded, cancel its dependents."""
+        await self._conn.execute(
+            """
+            UPDATE tasks
+            SET state = %s, state_reason = %s, result = %s,
+                finished_at = clock_timestamp(), blocked_since = NULL,
+                lease_owner = NULL, lease_expires_at = NULL
+            WHERE id = %s
+            """,
+            (state, reason, None if result is None else Jsonb(result), task_id),
+        )
+        await self._conn.execute(
+            "DELETE FROM resource_locks WHERE task_id = %s", (task_id,)
+        )
+        await self._record(
+            [task_id], f"task.{state}", {} if reason is None else {"reason": reason}
+        )
+        if state == "succeeded":
+            return
+        cancel_reason = f"dependency {task_id} {state}"
+        cancelled = await self._fetch(
+            """
+            WITH RECURSIVE dependents AS (
+                SELECT task_id FROM task_dependencies WHERE depends_on_id = %s
+                UNION
+                SELECT d.task_id FROM task_dependencies d
+                JOIN dependents ON d.depends_on_id = dependents.task_id
+            )
+            UPDATE tasks
+            SET state = 'cancelled', state_reason = %s,
+                finished_at = clock_timestamp()
+            WHERE state = 'pending' AND id IN (SELECT task_id FROM dependents)
+            RETURNING id
+            """,
+            (task_id, cancel_reason),
+        )
+        await self._record(
+            [row[0] for row in cancelled], "task.cancelled", {"reason": cancel_reason}
+        )
 
     @asynccontextmanager
     async def _scheduler_transaction(self) -> AsyncIterator[None]:

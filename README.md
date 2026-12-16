@@ -72,7 +72,7 @@ The project should prioritize:
 
 ## 📍 Project Status
 
-**Status:** Early development of v0.1. Tasks can be created, claimed under a lease with their resources locked, and completed, and their tool calls are checked and journaled. There is no worker process or crash recovery yet, so ORBIT cannot run agents on its own. See the [development guide](docs/development.md).
+**Status:** Early development of v0.1. Tasks can be created, claimed under a lease with their resources locked, and completed, and their tool calls are checked and journaled. Workers run agents written in Python, and tasks survive worker crashes: they are retried, or wait for a human review when the effect of a call is unknown. There is no command line, demo or integration with AI models yet. See the [development guide](docs/development.md).
 
 > **Security warning:** there is no sandbox. ORBIT only checks calls made through its Tool Runtime, and Python code can bypass it. Run only agents and tools that you trust.
 
