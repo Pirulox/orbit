@@ -127,7 +127,7 @@ Do not independently expand the scope of the project.
 
 ## 8. Current Project Status
 
-ORBIT is in early development of v0.1.
+**Read `docs/roadmap.md` at the start of every session.** It says where the project is, what is left to finish, what is proposed next and which questions are open. Update it whenever a milestone ends or a decision changes.
 
 - Approved designs are in `docs/design`: the coordination model (0001) and the v0.1 scope and milestones (0002). Follow them, and ask before deviating.
 - The README describes what currently works.

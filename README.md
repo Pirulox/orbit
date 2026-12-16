@@ -84,7 +84,7 @@ What works today, on a single machine:
 
 There is no integration with AI models, HTTP API, dashboard or sandbox yet.
 
-**Try it:** the [getting started guide](docs/getting-started.md) includes a demo where a worker is killed halfway. To work on ORBIT itself, see the [development guide](docs/development.md).
+**Try it:** the [getting started guide](docs/getting-started.md) includes a demo where a worker is killed halfway. To work on ORBIT itself, see the [development guide](docs/development.md) and the [roadmap](docs/roadmap.md).
 
 > **Security warning:** there is no sandbox. ORBIT only checks calls made through its Tool Runtime, and Python code can bypass it. Run only agents and tools that you trust.
 
