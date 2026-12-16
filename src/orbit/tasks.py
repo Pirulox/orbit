@@ -9,11 +9,11 @@ transaction starts, which may be long before it obtains the lock.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Collection, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from psycopg import AsyncConnection, IsolationLevel
@@ -24,6 +24,41 @@ from psycopg.types.json import Jsonb
 _SCHEDULER_LOCK_ID = 7_024_801_002
 
 DEFAULT_LEASE = timedelta(seconds=60)
+DEFAULT_RESERVE_AFTER = timedelta(seconds=60)
+
+type LockMode = Literal["shared", "exclusive"]
+
+# Tasks `t` that a worker could take if their resources were free.
+_CLAIMABLE = """
+    t.state = 'ready' AND t.available_at <= %(now)s
+    AND t.agent_type = ANY(%(agent_types)s)
+"""
+
+# Tasks that prevent task `t` from starting: those holding a conflicting lock,
+# and those with a conflicting reservation older than t's own wait. Ordering
+# reservations by age means that two tasks can never block each other.
+_BLOCKERS = """
+    SELECT held.task_id
+    FROM task_resources wanted
+    JOIN resource_locks held
+      ON resource_keys_overlap(wanted.resource_key, held.resource_key)
+     AND 'exclusive' IN (wanted.mode, held.mode)
+    WHERE wanted.task_id = t.id
+    UNION
+    SELECT other.id
+    FROM task_resources wanted
+    JOIN task_resources reserved
+      ON resource_keys_overlap(wanted.resource_key, reserved.resource_key)
+     AND 'exclusive' IN (wanted.mode, reserved.mode)
+    JOIN tasks other ON other.id = reserved.task_id
+    WHERE wanted.task_id = t.id
+      AND other.id <> t.id
+      AND other.state = 'ready'
+      AND other.available_at <= %(now)s
+      AND other.blocked_since <= %(now)s - %(reserve_after)s
+      AND (t.blocked_since IS NULL
+           OR (other.blocked_since, other.id) < (t.blocked_since, t.id))
+"""
 
 
 class UnknownTaskError(Exception):
@@ -76,23 +111,37 @@ class TaskStore:
     one after another.
     """
 
-    def __init__(self, conn: AsyncConnection, lease: timedelta) -> None:
+    def __init__(
+        self, conn: AsyncConnection, lease: timedelta, reserve_after: timedelta
+    ) -> None:
         self._conn = conn
         self._lease = lease
+        self._reserve_after = reserve_after
         self._mutex = asyncio.Lock()
 
     @classmethod
     @asynccontextmanager
     async def connect(
-        cls, database_url: str, *, lease: timedelta = DEFAULT_LEASE
+        cls,
+        database_url: str,
+        *,
+        lease: timedelta = DEFAULT_LEASE,
+        reserve_after: timedelta = DEFAULT_RESERVE_AFTER,
     ) -> AsyncIterator["TaskStore"]:
+        """Open a store.
+
+        ``reserve_after`` is how long a task can be held back by others before
+        conflicting tasks stop overtaking it. Use one value for all workers.
+        """
         if lease <= timedelta(0):
             raise ValueError("lease must be positive")
+        if reserve_after < timedelta(0):
+            raise ValueError("reserve_after must not be negative")
         async with await AsyncConnection.connect(database_url, autocommit=True) as conn:
             # Each statement must see what was committed before it, in
             # particular while this transaction was waiting for the lock.
             await conn.set_isolation_level(IsolationLevel.READ_COMMITTED)
-            yield cls(conn, lease)
+            yield cls(conn, lease, reserve_after)
 
     async def create(
         self,
@@ -100,6 +149,7 @@ class TaskStore:
         payload: Any = None,
         *,
         depends_on: Collection[UUID] = (),
+        resources: Mapping[str, LockMode] | None = None,
         priority: int = 0,
         dedup_key: str | None = None,
         max_attempts: int = 3,
@@ -109,8 +159,19 @@ class TaskStore:
         Dependencies must already exist and cannot be added later, which makes
         cycles impossible. If one has already failed or been cancelled, the
         task is created as cancelled, as if it had failed a moment later.
+
+        ``resources`` maps each key the task will use to "shared" (read) or
+        "exclusive" (write). Keys are hierarchical: locking "repo:orbit/src"
+        also covers "repo:orbit/src/api". They are compared as plain text, so
+        callers must always spell the same resource in the same way.
         """
         dependencies = list(set(depends_on))
+        resources = dict(resources or {})
+        for key, mode in resources.items():
+            if any(segment in ("", ".", "..") for segment in key.split("/")):
+                raise ValueError(f"invalid resource key: {key!r}")
+            if mode not in ("shared", "exclusive"):
+                raise ValueError(f"invalid lock mode for {key!r}: {mode!r}")
         async with self._scheduler_transaction():
             if dedup_key is not None:
                 existing = await self._fetch(
@@ -163,6 +224,11 @@ class TaskStore:
                 " SELECT %s, unnest(%s::uuid[])",
                 (task_id, dependencies),
             )
+            await self._conn.execute(
+                "INSERT INTO task_resources (task_id, resource_key, mode)"
+                " SELECT %s, * FROM unnest(%s::text[], %s::text[])",
+                (task_id, list(resources), list(resources.values())),
+            )
             await self._record([task_id], "task.created", {"state": state})
             if state == "cancelled":
                 await self._record([task_id], "task.cancelled", {"reason": reason})
@@ -172,37 +238,82 @@ class TaskStore:
         async with self._mutex:
             return await self._get(task_id)
 
+    async def blocked_by(self, task_id: UUID) -> list[UUID]:
+        """Tasks whose locks or reservations keep this ready task from starting."""
+        async with self._mutex, self._conn.transaction():
+            if (await self._get(task_id)).state != "ready":
+                return []
+            [(now,)] = await self._fetch("SELECT clock_timestamp()", ())
+            rows = await self._fetch(
+                f"SELECT blocker.task_id FROM tasks t"
+                f" CROSS JOIN LATERAL ({_BLOCKERS}) AS blocker"
+                f" WHERE t.id = %(task_id)s ORDER BY 1",
+                {"task_id": task_id, "now": now, "reserve_after": self._reserve_after},
+            )
+            return [row[0] for row in rows]
+
     async def claim(self, worker_id: str, agent_types: Sequence[str]) -> Claim | None:
         """Take the next ready task for these agent types, if there is one.
 
-        Higher priority goes first, then the oldest task.
+        Tasks whose resources are in use are skipped. Otherwise, reservations go
+        first, then higher priority, then the oldest task. The task's resources
+        are locked until it finishes.
         """
         if not worker_id:
             raise ValueError("worker_id must not be empty")
         async with self._scheduler_transaction():
+            [(now,)] = await self._fetch("SELECT clock_timestamp()", ())
+            params = {
+                "now": now,
+                "reserve_after": self._reserve_after,
+                "agent_types": list(agent_types),
+                "worker": worker_id,
+                "lease": self._lease,
+            }
+            # Only tasks that a worker wanted to take start waiting for a
+            # reservation. Otherwise, a task for an agent type that nobody
+            # runs would end up blocking its resources.
+            newly_blocked = await self._fetch(
+                f"""
+                UPDATE tasks t SET blocked_since = %(now)s
+                WHERE {_CLAIMABLE} AND t.blocked_since IS NULL
+                  AND EXISTS ({_BLOCKERS})
+                RETURNING t.id
+                """,
+                params,
+            )
+            await self._record([row[0] for row in newly_blocked], "task.blocked", {})
             rows = await self._fetch(
-                """
+                f"""
                 UPDATE tasks
                 SET state = 'running',
                     state_reason = NULL,
-                    lease_owner = %s,
-                    lease_expires_at = clock_timestamp() + %s,
+                    blocked_since = NULL,
+                    lease_owner = %(worker)s,
+                    lease_expires_at = %(now)s + %(lease)s,
                     fencing_token = fencing_token + 1,
                     attempts = attempts + 1
                 WHERE id = (
-                    SELECT id FROM tasks
-                    WHERE state = 'ready'
-                      AND agent_type = ANY(%s)
-                      AND available_at <= clock_timestamp()
-                    ORDER BY priority DESC, created_at, id
+                    SELECT t.id FROM tasks t
+                    WHERE {_CLAIMABLE} AND NOT EXISTS ({_BLOCKERS})
+                    ORDER BY
+                        CASE WHEN t.blocked_since <= %(now)s - %(reserve_after)s
+                             THEN t.blocked_since END NULLS LAST,
+                        t.priority DESC, t.created_at, t.id
                     LIMIT 1
                 )
                 RETURNING id, agent_type, payload, attempts, fencing_token
                 """,
-                (worker_id, self._lease, list(agent_types)),
+                params,
             )
             if not rows:
                 return None
+            await self._conn.execute(
+                "INSERT INTO resource_locks (task_id, resource_key, mode)"
+                " SELECT task_id, resource_key, mode FROM task_resources"
+                " WHERE task_id = %s",
+                (rows[0][0],),
+            )
             claim = Claim(*rows[0])
             await self._record(
                 [claim.task_id],
@@ -296,6 +407,9 @@ class TaskStore:
         )
         if not rows:
             raise _lease_lost(claim)
+        await self._conn.execute(
+            "DELETE FROM resource_locks WHERE task_id = %s", (claim.task_id,)
+        )
         payload: dict[str, Any] = {"fencing_token": claim.fencing_token}
         if reason is not None:
             payload["reason"] = reason
@@ -324,7 +438,9 @@ class TaskStore:
             raise UnknownTaskError(f"task {task_id} does not exist")
         return task
 
-    async def _fetch(self, query: str, params: Sequence[Any]) -> list[tuple]:
+    async def _fetch(
+        self, query: str, params: Sequence[Any] | Mapping[str, Any]
+    ) -> list[tuple]:
         cursor = await self._conn.execute(query, params)
         return await cursor.fetchall()
 

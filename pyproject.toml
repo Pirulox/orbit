@@ -11,7 +11,10 @@ classifiers = ["Private :: Do Not Upload"]
 dependencies = ["psycopg[binary]>=3.2"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "hypothesis>=6.100",
+    "pytest>=8",
+]
 
 [build-system]
 requires = ["hatchling"]
