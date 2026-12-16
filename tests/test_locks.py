@@ -70,6 +70,15 @@ async def test_blocked_task_holds_nothing(conn, database_url):
         assert (await store.claim("w", ["x"])).task_id == other.id
 
 
+async def test_task_holding_locks_goes_before_higher_priority(conn, database_url):
+    """A retried task keeps its locks. Free tasks must not overtake it."""
+    async with TaskStore.connect(database_url, retry_delay=timedelta(0)) as store:
+        task = await store.create("x", resources={"a": "exclusive"}, priority=1)
+        await store.retry(await store.claim("w", ["x"]), "again")
+        await store.create("x", resources={"b": "exclusive"}, priority=9)
+        assert (await store.claim("w", ["x"])).task_id == task.id
+
+
 @pytest.mark.parametrize("key", ["", "/a", "a/", "a//b", "a/../b", "./a"])
 async def test_invalid_keys_are_rejected(conn, database_url, key):
     async with TaskStore.connect(database_url) as store:
