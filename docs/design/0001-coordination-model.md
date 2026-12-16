@@ -143,7 +143,7 @@ stateDiagram-v2
 
 - `cancelled` is also a final state, reachable from any unfinished state. Cancelling a running task revokes its lease, but cannot undo a call already in progress; an unresolved `unsafe` step goes to `needs_review` first.
 - A `waiting` parent releases its locks, so that its subtasks can use them.
-- Dependencies must form a graph without cycles, checked on creation.
+- Dependencies must form a graph without cycles. A task can only depend on tasks that already exist, and dependencies cannot be added later, so cycles are impossible.
 - If a dependency fails or is cancelled, its dependents are cancelled with that reason.
 - A `ready` task blocked by a lock exposes which task holds it.
 
@@ -156,7 +156,9 @@ stateDiagram-v2
 3. Check its locks for conflicts. If there are any, try the next task.
 4. Insert the locks, increment the fencing token, set the lease and mark it `running`.
 
-Serializing claims is deliberate: it makes correctness easy to reason about. Claims should be rare compared with step duration; if benchmarks show otherwise, this is the first thing to optimize.
+Creating and finishing tasks take the same lock, because they also change which tasks are ready. Heartbeats do not.
+
+Serializing is deliberate: it makes correctness easy to reason about. Claims should be rare compared with step duration; if benchmarks show otherwise, this is the first thing to optimize.
 
 **Tool call:**
 
