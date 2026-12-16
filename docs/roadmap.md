@@ -12,8 +12,9 @@ What works is described in the [README](../README.md), and how to use it in the 
 
 ## To finish v0.1
 
-1. **Cover a gap in the lock tests.** Six bugs were introduced on purpose, one at a time, in a copy of the code. `tests/test_locks.py` and `tests/test_locks_random.py` caught five. They did not notice when reservations stopped going first in the `ORDER BY` of `TaskStore.claim`. The code is correct, but nothing protects that line. It needs a test where a task with a reservation and a newer one with higher priority, which do not conflict, are both free to start: the reservation must be claimed first. Then check that the test fails without that line.
-2. **Release `v0.1.0`** on GitHub: version number, tag and release notes. It needs the project owner's approval.
+1. **Release `v0.1.0`** on GitHub: version number, tag and release notes. It needs the project owner's approval.
+
+Done: the gap in the lock tests. `test_task_holding_locks_goes_before_higher_priority` in `tests/test_locks.py` fails when the line that puts tasks holding locks first is removed from `TaskStore.claim`.
 
 ## Proposed for v0.2
 
