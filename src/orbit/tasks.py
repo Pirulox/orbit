@@ -1,4 +1,4 @@
-"""Task creation, claims and completion.
+"""Task creation, claims, completion and the journal of steps.
 
 Every operation is one short transaction. Those that change which tasks exist,
 are ready or are owned take a global lock, so they run one at a time
@@ -26,7 +26,15 @@ _SCHEDULER_LOCK_ID = 7_024_801_002
 DEFAULT_LEASE = timedelta(seconds=60)
 DEFAULT_RESERVE_AFTER = timedelta(seconds=60)
 
+# How long a lease outlives the timeout of a call, to stop it and record it.
+_CALL_MARGIN = timedelta(seconds=5)
+
 type LockMode = Literal["shared", "exclusive"]
+type ToolClass = Literal["read_only", "idempotent", "unsafe"]
+
+_STEP_COLUMNS = """
+    sequence, tool, tool_class, input, idempotency_key, status, result, error
+"""
 
 # Tasks `t` that a worker could take if their resources were free.
 _CLAIMABLE = """
@@ -77,6 +85,14 @@ class LeaseLostError(Exception):
     """The claim is no longer current: its work must stop."""
 
 
+class ResourceNotLockedError(Exception):
+    """A call needs a resource that its task did not declare."""
+
+
+class UnresolvedStepError(Exception):
+    """An earlier call may or may not have taken effect."""
+
+
 @dataclass(frozen=True)
 class Task:
     id: UUID
@@ -102,6 +118,20 @@ class Claim:
     payload: Any
     attempt: int
     fencing_token: int
+
+
+@dataclass(frozen=True)
+class Step:
+    """One tool call in the journal of a task."""
+
+    sequence: int
+    tool: str
+    tool_class: ToolClass
+    input: dict[str, Any]
+    idempotency_key: str
+    status: Literal["started", "completed"]
+    result: Any
+    error: str | None
 
 
 class TaskStore:
@@ -167,11 +197,7 @@ class TaskStore:
         """
         dependencies = list(set(depends_on))
         resources = dict(resources or {})
-        for key, mode in resources.items():
-            if any(segment in ("", ".", "..") for segment in key.split("/")):
-                raise ValueError(f"invalid resource key: {key!r}")
-            if mode not in ("shared", "exclusive"):
-                raise ValueError(f"invalid lock mode for {key!r}: {mode!r}")
+        _check_resources(resources)
         async with self._scheduler_transaction():
             if dedup_key is not None:
                 existing = await self._fetch(
@@ -323,11 +349,13 @@ class TaskStore:
             return claim
 
     async def heartbeat(self, claim: Claim) -> None:
-        """Renew the lease. An expired lease cannot be renewed."""
+        """Renew the lease, never shortening it. An expired one cannot be renewed."""
         async with self._mutex:
             rows = await self._fetch(
                 """
-                UPDATE tasks SET lease_expires_at = clock_timestamp() + %s
+                UPDATE tasks
+                SET lease_expires_at =
+                    greatest(lease_expires_at, clock_timestamp() + %s)
                 WHERE id = %s AND fencing_token = %s AND state = 'running'
                   AND lease_expires_at > clock_timestamp()
                 RETURNING id
@@ -384,6 +412,162 @@ class TaskStore:
                 {"reason": cancel_reason},
             )
 
+    async def steps(self, task_id: UUID) -> list[Step]:
+        async with (
+            self._mutex,
+            self._conn.cursor(row_factory=class_row(Step)) as cursor,
+        ):
+            await cursor.execute(
+                f"SELECT {_STEP_COLUMNS} FROM steps WHERE task_id = %s ORDER BY sequence",
+                (task_id,),
+            )
+            return await cursor.fetchall()
+
+    async def start_step(
+        self,
+        claim: Claim,
+        *,
+        tool: str,
+        tool_class: ToolClass,
+        input: dict[str, Any],
+        resources: Mapping[str, LockMode],
+        timeout: timedelta,
+    ) -> Step:
+        """Authorize a call and record that it is about to run.
+
+        The lease is extended to outlast the timeout.
+        """
+        async with self._call_transaction(claim, resources, timeout):
+            [(last, unresolved)] = await self._fetch(
+                "SELECT coalesce(max(sequence), 0),"
+                " coalesce(bool_or(status = 'started'), false)"
+                " FROM steps WHERE task_id = %s",
+                (claim.task_id,),
+            )
+            if unresolved:
+                raise UnresolvedStepError(f"step {last} has no recorded result")
+            sequence = last + 1
+            await self._conn.execute(
+                "INSERT INTO steps (task_id, sequence, fencing_token, tool, tool_class,"
+                " input, idempotency_key) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (
+                    claim.task_id,
+                    sequence,
+                    claim.fencing_token,
+                    tool,
+                    tool_class,
+                    Jsonb(input),
+                    f"{claim.task_id}:{sequence}",
+                ),
+            )
+            return await self._step_event(claim, sequence, "step.started")
+
+    async def restart_step(
+        self,
+        claim: Claim,
+        sequence: int,
+        *,
+        resources: Mapping[str, LockMode],
+        timeout: timedelta,
+    ) -> Step:
+        """Authorize repeating a call interrupted in an earlier attempt."""
+        async with self._call_transaction(claim, resources, timeout):
+            rows = await self._fetch(
+                "UPDATE steps SET fencing_token = %s, started_at = clock_timestamp()"
+                " WHERE task_id = %s AND sequence = %s AND status = 'started'"
+                " AND tool_class <> 'unsafe' AND fencing_token < %s RETURNING sequence",
+                (claim.fencing_token, claim.task_id, sequence, claim.fencing_token),
+            )
+            if not rows:
+                raise UnresolvedStepError(f"step {sequence} cannot be repeated")
+            return await self._step_event(claim, sequence, "step.restarted")
+
+    async def complete_step(
+        self,
+        claim: Claim,
+        sequence: int,
+        *,
+        result: Any = None,
+        error: str | None = None,
+    ) -> Step:
+        """Record the outcome of a call, if the claim is still current."""
+        if error is not None:
+            # PostgreSQL text accepts neither of these.
+            error = error.replace("\0", "\ufffd").encode(errors="replace").decode()
+        async with self._mutex, self._conn.transaction():
+            await self._lock_owned_task(claim)
+            rows = await self._fetch(
+                "UPDATE steps SET status = 'completed', result = %s, error = %s,"
+                " completed_at = clock_timestamp()"
+                " WHERE task_id = %s AND sequence = %s AND fencing_token = %s"
+                " AND status = 'started' RETURNING sequence",
+                (
+                    None if result is None else Jsonb(result),
+                    error,
+                    claim.task_id,
+                    sequence,
+                    claim.fencing_token,
+                ),
+            )
+            if not rows:
+                raise ValueError(f"step {sequence} is not in progress")
+            return await self._step_event(claim, sequence, "step.completed")
+
+    @asynccontextmanager
+    async def _call_transaction(
+        self, claim: Claim, resources: Mapping[str, LockMode], timeout: timedelta
+    ) -> AsyncIterator[None]:
+        _check_resources(resources)
+        async with self._mutex, self._conn.transaction():
+            await self._lock_owned_task(claim)
+            held = await self._fetch(
+                "SELECT resource_key, mode FROM resource_locks WHERE task_id = %s",
+                (claim.task_id,),
+            )
+            for key, mode in resources.items():
+                if not any(
+                    (key == held_key or key.startswith(held_key + "/"))
+                    and held_mode in ("exclusive", mode)
+                    for held_key, held_mode in held
+                ):
+                    raise ResourceNotLockedError(
+                        f"task {claim.task_id} has no {mode} lock on {key!r}"
+                    )
+            await self._conn.execute(
+                "UPDATE tasks SET lease_expires_at ="
+                " greatest(lease_expires_at, clock_timestamp() + %s) WHERE id = %s",
+                (timeout + _CALL_MARGIN, claim.task_id),
+            )
+            yield
+
+    async def _lock_owned_task(self, claim: Claim) -> None:
+        """Check ownership and keep it unchanged until the transaction ends."""
+        rows = await self._fetch(
+            "SELECT lease_expires_at > clock_timestamp() FROM tasks"
+            " WHERE id = %s AND fencing_token = %s AND state = 'running' FOR UPDATE",
+            (claim.task_id, claim.fencing_token),
+        )
+        if rows != [(True,)]:
+            raise _lease_lost(claim)
+
+    async def _step_event(self, claim: Claim, sequence: int, event_type: str) -> Step:
+        async with self._conn.cursor(row_factory=class_row(Step)) as cursor:
+            await cursor.execute(
+                f"SELECT {_STEP_COLUMNS} FROM steps WHERE task_id = %s AND sequence = %s",
+                (claim.task_id, sequence),
+            )
+            step = await cursor.fetchone()
+        assert step is not None
+        payload = {
+            "sequence": sequence,
+            "tool": step.tool,
+            "fencing_token": claim.fencing_token,
+        }
+        if step.error is not None:
+            payload["error"] = step.error
+        await self._record([claim.task_id], event_type, payload)
+        return step
+
     async def _finish(
         self, claim: Claim, state: str, reason: str | None, result: Any
     ) -> None:
@@ -407,6 +591,15 @@ class TaskStore:
         )
         if not rows:
             raise _lease_lost(claim)
+        # Its resources may be in an inconsistent state: keep them locked.
+        if await self._fetch(
+            "SELECT FROM steps WHERE task_id = %s AND status = 'started'"
+            " AND tool_class <> 'read_only'",
+            (claim.task_id,),
+        ):
+            raise UnresolvedStepError(
+                f"task {claim.task_id} has a call without a recorded result"
+            )
         await self._conn.execute(
             "DELETE FROM resource_locks WHERE task_id = %s", (claim.task_id,)
         )
@@ -452,6 +645,14 @@ class TaskStore:
             " SELECT id, %s, %s FROM unnest(%s::uuid[]) AS id",
             (event_type, Jsonb(payload), task_ids),
         )
+
+
+def _check_resources(resources: Mapping[str, LockMode]) -> None:
+    for key, mode in resources.items():
+        if any(segment in ("", ".", "..") for segment in key.split("/")):
+            raise ValueError(f"invalid resource key: {key!r}")
+        if mode not in ("shared", "exclusive"):
+            raise ValueError(f"invalid lock mode for {key!r}: {mode!r}")
 
 
 def _lease_lost(claim: Claim) -> LeaseLostError:
