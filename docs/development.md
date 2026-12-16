@@ -18,7 +18,7 @@ ORBIT needs [uv](https://docs.astral.sh/uv/), Python 3.12 or later and PostgreSQ
 
    ```
    uv sync
-   uv run --env-file .env python -m orbit.db.migrate
+   uv run --env-file .env orbit migrate
    ```
 
 ## Tests

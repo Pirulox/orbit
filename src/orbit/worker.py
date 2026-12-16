@@ -1,12 +1,26 @@
 """Workers claim tasks and run the agents that carry them out."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+import logging
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from orbit.tasks import Claim, LeaseLostError, TaskStore, UnresolvedStepError
-from orbit.tools import Session, ToolRuntime
+import psycopg
+
+from orbit.tasks import (
+    DEFAULT_LEASE,
+    Claim,
+    LeaseLostError,
+    TaskStore,
+    UnresolvedStepError,
+)
+from orbit.tools import Session, Tool, ToolRuntime
+
+_RECONNECT_SECONDS = 2
+
+logger = logging.getLogger(__name__)
 
 # Receives the session of a claimed task and returns the result of the task.
 # ``session.claim.payload`` says what to do, and ``session.history`` what
@@ -16,6 +30,16 @@ type Agent = Callable[[Session], Awaitable[Any]]
 
 class TaskFailedError(Exception):
     """Raised by an agent when trying again would not help."""
+
+
+@dataclass(frozen=True)
+class App:
+    """Everything a worker needs to know to run your agents."""
+
+    agents: Mapping[str, Agent]
+    tools: Sequence[Tool]
+    # The names of the tools that each agent type may use.
+    allowed: Mapping[str, Collection[str]]
 
 
 class Worker:
@@ -49,10 +73,14 @@ class Worker:
         claim = await self._store.claim(self._id, list(self._agents))
         if claim is None:
             return False
+        logger.info("%s started task %s", self._id, claim.task_id)
         try:
             await self._run(claim)
         except LeaseLostError:
-            pass  # The task was cancelled or belongs to another worker.
+            # The task was cancelled or belongs to another worker.
+            logger.info("%s lost task %s", self._id, claim.task_id)
+        else:
+            logger.info("%s ended its attempt at task %s", self._id, claim.task_id)
         return True
 
     async def _run(self, claim: Claim) -> None:
@@ -99,6 +127,28 @@ class Worker:
         while not stop.is_set():
             await self._store.recover_expired()
             await _wait(stop, self._poll_seconds)
+
+
+async def serve(
+    database_url: str,
+    worker_id: str,
+    app: App,
+    stop: asyncio.Event,
+    *,
+    lease: timedelta = DEFAULT_LEASE,
+) -> None:
+    """Run a worker until ``stop`` is set, reconnecting to the database if needed.
+
+    A task interrupted by a lost connection is recovered when its lease expires.
+    """
+    while not stop.is_set():
+        try:
+            async with TaskStore.connect(database_url, lease=lease) as store:
+                runtime = ToolRuntime(store, app.tools, app.allowed)
+                await Worker(worker_id, store, runtime, app.agents).run(stop)
+        except* psycopg.OperationalError as errors:
+            logger.warning("%s lost the database: %s", worker_id, errors.exceptions[0])
+            await _wait(stop, _RECONNECT_SECONDS)
 
 
 async def _wait(event: asyncio.Event, seconds: float) -> bool:
