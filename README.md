@@ -79,3 +79,7 @@ No final implementation decisions should be considered approved until they have 
 ## 🌍 Long-Term Vision
 
 ORBIT aims to become an open-source runtime infrastructure for autonomous AI agents, allowing developers to build complex multi-agent systems without having to implement execution management, coordination, persistence and observability themselves.
+
+## 📄 License
+
+ORBIT is licensed under the [Apache License 2.0](LICENSE).
