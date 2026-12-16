@@ -12,6 +12,7 @@ import json
 import multiprocessing
 import os
 import pickle
+import signal
 import threading
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
@@ -255,6 +256,9 @@ def _process_main(
     call: ToolCall,
     timeout: float,
 ) -> None:
+    # Ctrl+C reaches every process of a terminal, but a worker that is asked to
+    # stop finishes its task first.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     threading.Thread(target=_limit_lifetime, args=(timeout,), daemon=True).start()
     try:
         message = ("result", function(call))

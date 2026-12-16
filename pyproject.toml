@@ -10,6 +10,9 @@ license-files = ["LICENSE"]
 classifiers = ["Private :: Do Not Upload"]
 dependencies = ["psycopg[binary]>=3.2"]
 
+[project.scripts]
+orbit = "orbit.cli:main"
+
 [dependency-groups]
 dev = [
     "hypothesis>=6.100",

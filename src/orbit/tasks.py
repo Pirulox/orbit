@@ -113,6 +113,7 @@ class Task:
     result: Any
     priority: int
     dedup_key: str | None
+    lease_owner: str | None
     attempts: int
     max_attempts: int
     created_at: datetime
@@ -142,6 +143,13 @@ class Step:
     status: Literal["started", "completed"]
     result: Any
     error: str | None
+
+
+@dataclass(frozen=True)
+class Event:
+    type: str
+    payload: dict[str, Any]
+    created_at: datetime
 
 
 class TaskStore:
@@ -285,6 +293,29 @@ class TaskStore:
     async def get(self, task_id: UUID) -> Task:
         async with self._mutex:
             return await self._get(task_id)
+
+    async def list_tasks(self, *, state: str | None = None, limit: int = 50) -> list[Task]:
+        """The newest tasks, optionally only those in one state."""
+        async with self._mutex, self._conn.transaction():
+            rows = await self._fetch(
+                "SELECT id FROM tasks WHERE %s::text IS NULL OR state = %s"
+                " ORDER BY created_at DESC, id LIMIT %s",
+                (state, state, limit),
+            )
+            return [await self._get(row[0]) for row in rows]
+
+    async def events(self, task_id: UUID) -> list[Event]:
+        """The history of a task, oldest first."""
+        async with (
+            self._mutex,
+            self._conn.cursor(row_factory=class_row(Event)) as cursor,
+        ):
+            await cursor.execute(
+                "SELECT type, payload, created_at FROM events"
+                " WHERE task_id = %s ORDER BY id",
+                (task_id,),
+            )
+            return await cursor.fetchall()
 
     async def blocked_by(self, task_id: UUID) -> list[UUID]:
         """Tasks whose locks or reservations keep this ready task from starting."""
@@ -789,7 +820,8 @@ class TaskStore:
             await cursor.execute(
                 """
                 SELECT id, agent_type, payload, state, state_reason, result, priority,
-                       dedup_key, attempts, max_attempts, created_at, finished_at
+                       dedup_key, lease_owner, attempts, max_attempts, created_at,
+                       finished_at
                 FROM tasks WHERE id = %s
                 """,
                 (task_id,),

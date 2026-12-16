@@ -4,6 +4,7 @@ from orbit._loop import run
 from orbit.tasks import (
     Claim,
     DuplicateTaskError,
+    Event,
     LeaseLostError,
     NotInReviewError,
     ResourceNotLockedError,
@@ -22,12 +23,14 @@ from orbit.tools import (
     ToolRuntime,
     UnknownOutcomeError,
 )
-from orbit.worker import Agent, TaskFailedError, Worker
+from orbit.worker import Agent, App, TaskFailedError, Worker, serve
 
 __all__ = [
     "Agent",
+    "App",
     "Claim",
     "DuplicateTaskError",
+    "Event",
     "LeaseLostError",
     "NotInReviewError",
     "ResourceNotLockedError",
@@ -46,4 +49,5 @@ __all__ = [
     "UnresolvedStepError",
     "Worker",
     "run",
+    "serve",
 ]

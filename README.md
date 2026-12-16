@@ -72,7 +72,19 @@ The project should prioritize:
 
 ## 📍 Project Status
 
-**Status:** Early development of v0.1. Tasks can be created, claimed under a lease with their resources locked, and completed, and their tool calls are checked and journaled. Workers run agents written in Python, and tasks survive worker crashes: they are retried, or wait for a human review when the effect of a call is unknown. There is no command line, demo or integration with AI models yet. See the [development guide](docs/development.md).
+**Status:** v0.1 is feature complete and not released yet. It is meant for evaluation, not for production.
+
+What works today, on a single machine:
+
+- Tasks with priorities, dependencies and exclusive or shared resources.
+- Several workers running agents written in Python.
+- A journal of tool calls, with a list of allowed tools per agent type.
+- Recovery when a worker dies: tasks are retried, or wait for a human review when the effect of a call is unknown.
+- A command line to run workers, inspect and cancel tasks, and resolve reviews.
+
+There is no integration with AI models, HTTP API, dashboard or sandbox yet.
+
+**Try it:** the [getting started guide](docs/getting-started.md) includes a demo where a worker is killed halfway. To work on ORBIT itself, see the [development guide](docs/development.md).
 
 > **Security warning:** there is no sandbox. ORBIT only checks calls made through its Tool Runtime, and Python code can bypass it. Run only agents and tools that you trust.
 
