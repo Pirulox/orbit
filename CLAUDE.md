@@ -127,19 +127,13 @@ Do not independently expand the scope of the project.
 
 ## 8. Current Project Status
 
-ORBIT is currently in the planning and architecture definition stage.
+ORBIT is in early development of v0.1.
 
-The initial goal is to establish:
+- Approved designs are in `docs/design`: the coordination model (0001) and the v0.1 scope and milestones (0002). Follow them, and ask before deviating.
+- The README describes what currently works.
+- Setup and test instructions are in `docs/development.md`.
 
-- Product requirements.
-- System architecture.
-- Agent coordination model.
-- Execution lifecycle.
-- Persistence strategy.
-- Technology decisions.
-- Initial development roadmap.
-
-Do not assume that any proposed component has already been implemented.
+Do not assume that a component described in a design has already been implemented.
 
 ## 9. Long-Term Vision
 

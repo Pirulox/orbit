@@ -72,7 +72,7 @@ The project should prioritize:
 
 ## 📍 Project Status
 
-**Status:** Early development of v0.1. Only the database schema and its migrations exist; ORBIT cannot run agents yet. See the [development guide](docs/development.md).
+**Status:** Early development of v0.1. Tasks can be created, claimed under a lease and completed; resource locks, tool execution and crash recovery do not exist yet, so ORBIT cannot run agents. See the [development guide](docs/development.md).
 
 No final implementation decisions should be considered approved until they have been explicitly evaluated and documented.
 
