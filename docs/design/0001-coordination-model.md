@@ -107,6 +107,8 @@ If a worker dies during a step, the journal says `started` and nothing more. Eac
 | `idempotent` | Write a full file; API call with an idempotency key | Retry with the same key |
 | `unsafe` | Send an email | Move the task to `needs_review` |
 
+A tool can also report a failure whose effects are known. That is a normal result, which the agent sees; any other error or a timeout leaves the outcome unknown.
+
 Tools that do not declare a class are treated as `unsafe`. While a task is in `needs_review` it keeps its locks, because the resource may be in an inconsistent state.
 
 **Trade-off:** this prefers stopping over guessing. Badly classified tools will generate unnecessary reviews.
@@ -170,7 +172,7 @@ Serializing is deliberate: it makes correctness easy to reason about. Claims sho
 
 **Reaper:** a periodic job finds expired leases and applies D4: queue again, send to review, or fail if no attempts remain. Retries use exponential backoff.
 
-**Remaining gap:** a timeout on our side does not prove that an external call stopped. A late effect is still possible, so the Tool Runtime must kill local processes on timeout, and remote calls with no confirmed result count as unknown outcomes.
+**Remaining gap:** a timeout on our side does not prove that an external call stopped. A late effect is still possible, so the Tool Runtime runs blocking tools in their own process and kills it on timeout or if the worker dies, and remote calls with no confirmed result count as unknown outcomes.
 
 ### Data sketch
 
