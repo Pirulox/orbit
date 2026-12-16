@@ -79,6 +79,7 @@ No final implementation decisions should be considered approved until they have 
 Accepted designs (not implemented yet):
 
 - [0001 — Agent Coordination Model](docs/design/0001-coordination-model.md)
+- [0002 — Scope of the First Version (v0.1)](docs/design/0002-v0.1-scope.md)
 
 ## 🌍 Long-Term Vision
 
