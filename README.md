@@ -1,0 +1,81 @@
+# ORBIT — Autonomous AI Runtime
+
+**ORBIT** is an open-source infrastructure platform designed to execute, coordinate and manage autonomous AI agents reliably.
+
+Its main purpose is to allow multiple AI agents to work simultaneously without interfering with each other, duplicating tasks or accessing resources they are not authorized to use.
+
+ORBIT aims to provide the infrastructure needed to build, orchestrate and supervise complex multi-agent systems.
+
+## 🎯 Project Vision
+
+Build a robust runtime where autonomous agents can collaborate, execute tasks independently and coordinate their actions through a centralized system.
+
+ORBIT should solve some of the main challenges of multi-agent systems:
+
+- **Agent Coordination:** Prevent agents from interfering with each other.
+- **Task Management:** Assign, distribute and track tasks between agents.
+- **Concurrency Control:** Prevent conflicting operations and simultaneous modifications of shared resources.
+- **Execution Management:** Control the lifecycle of agent executions.
+- **Persistent State:** Preserve execution state and recover from interruptions.
+- **Resource Management:** Control access to tools, resources and execution environments.
+- **Observability:** Monitor agent activity, decisions, execution times and resource consumption.
+
+## 🧠 Core Principles
+
+1. Multiple agents must be able to work concurrently and safely.
+2. Agents must have clearly defined responsibilities and permissions.
+3. Shared resources must be protected against conflicting operations.
+4. Every execution must be traceable.
+5. Interrupted tasks should be recoverable whenever possible.
+6. The system should be modular, extensible and scalable.
+7. Reliability and correctness are more important than unnecessary complexity.
+
+## 🏗️ Main Components
+
+- **Orchestrator:** Coordinates agents and manages task execution.
+- **Agent Registry:** Registers agents and their configurations.
+- **Task Manager:** Assigns, tracks and manages tasks.
+- **Execution Runtime:** Executes agent operations.
+- **Coordination Engine:** Manages concurrency, shared resources and conflicts.
+- **Memory & Persistence:** Stores execution state and relevant information.
+- **Tool Runtime:** Manages tools, permissions and isolated execution.
+- **Observability:** Tracks executions, events, errors and resource consumption.
+
+## 🛠️ Proposed Technology Stack
+
+The final stack is subject to technical evaluation.
+
+| Component | Proposed technology |
+|---|---|
+| Agent SDK | Python |
+| API | FastAPI |
+| Runtime | Rust / Python |
+| Database | PostgreSQL |
+| Communication | gRPC |
+| Frontend | React + TypeScript |
+| Infrastructure | Docker |
+| Observability | OpenTelemetry |
+
+## 🚀 Development Philosophy
+
+ORBIT will be developed incrementally, prioritizing a reliable execution and coordination engine before introducing more advanced features.
+
+The project should prioritize:
+
+- Clean architecture.
+- Modular components.
+- Well-defined interfaces.
+- Automated testing.
+- Technical documentation.
+- Reproducible benchmarks.
+- Security and reliability.
+
+## 📍 Project Status
+
+**Status:** Planning and architecture definition.
+
+No final implementation decisions should be considered approved until they have been explicitly evaluated and documented.
+
+## 🌍 Long-Term Vision
+
+ORBIT aims to become an open-source runtime infrastructure for autonomous AI agents, allowing developers to build complex multi-agent systems without having to implement execution management, coordination, persistence and observability themselves.
