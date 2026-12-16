@@ -288,12 +288,13 @@ async def test_resuming_an_interrupted_call(conn, database_url, tool_class):
 
 WORKER = """
 import asyncio, sys
+from datetime import timedelta
 from orbit.tools import ToolCall, _run_in_process
 from test_tools import append_later
 
 if __name__ == "__main__":
     call = ToolCall({"path": sys.argv[1], "delay": 2}, "k")
-    asyncio.run(_run_in_process(append_later, call))
+    asyncio.run(_run_in_process(append_later, call, timedelta(minutes=1)))
 """
 
 

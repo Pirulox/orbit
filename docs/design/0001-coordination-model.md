@@ -79,7 +79,7 @@ Rules:
 
 - Locks are `shared` (read) or `exclusive` (write).
 - Keys are hierarchical, such as `repo:orbit/src/api`. A lock on a parent conflicts with locks on its children. Keys are compared as plain text: whoever creates them must always spell the same resource in the same way, including upper and lower case.
-- A task gets all its locks or none, in the same transaction as the claim.
+- A task gets all its locks or none, in the same transaction as the claim. It keeps them until it finishes, also while it waits to be retried: if others changed its resources in between, its journal would no longer be true.
 - Using an undeclared resource is rejected by the Tool Runtime.
 - A running task may request more locks, but never waits while holding others. If the request fails, the task stops at a step boundary, releases everything and is queued again with the larger set.
 
@@ -143,7 +143,7 @@ stateDiagram-v2
     failed --> [*]
 ```
 
-- `cancelled` is also a final state, reachable from any unfinished state. Cancelling a running task revokes its lease, but cannot undo a call already in progress; an unresolved `unsafe` step goes to `needs_review` first.
+- `cancelled` is also a final state, reachable from any unfinished state. Cancelling a running task revokes its lease, but cannot undo a call already in progress; an unresolved `unsafe` or `idempotent` step goes to `needs_review` first.
 - A `waiting` parent releases its locks, so that its subtasks can use them.
 - Dependencies must form a graph without cycles. A task can only depend on tasks that already exist, and dependencies cannot be added later, so cycles are impossible.
 - If a dependency fails or is cancelled, its dependents are cancelled with that reason.
@@ -170,7 +170,7 @@ Serializing is deliberate: it makes correctness easy to reason about. Claims sho
 
 **Heartbeat:** workers renew the lease periodically. Initial values to validate: 60 s lease, 15 s heartbeat. Calls longer than the lease need it extended first. Expiry always uses the database clock.
 
-**Reaper:** a periodic job finds expired leases and applies D4: queue again, send to review, or fail if no attempts remain. Retries use exponential backoff.
+**Reaper:** a periodic job finds expired leases and applies D4: queue again, send to review, or fail if no attempts remain. If the last attempt left an `idempotent` step unresolved, the task goes to review instead of failing, because its resources may be inconsistent. Retries use exponential backoff.
 
 **Remaining gap:** a timeout on our side does not prove that an external call stopped. A late effect is still possible, so the Tool Runtime runs blocking tools in their own process and kills it on timeout or if the worker dies, and remote calls with no confirmed result count as unknown outcomes.
 
