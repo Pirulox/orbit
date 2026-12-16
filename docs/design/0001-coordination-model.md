@@ -1,6 +1,6 @@
 # 0001 — Agent Coordination Model
 
-- **Status:** Accepted (D1–D5). Not implemented yet.
+- **Status:** Accepted (D1–D5). Implementation in progress; see [0002](0002-v0.1-scope.md).
 - **Date:** 2026-12-16 (proposed and accepted)
 - **Decision owner:** project owner
 

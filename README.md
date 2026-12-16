@@ -72,11 +72,11 @@ The project should prioritize:
 
 ## 📍 Project Status
 
-**Status:** Planning and architecture definition.
+**Status:** Early development of v0.1. Only the database schema and its migrations exist; ORBIT cannot run agents yet. See the [development guide](docs/development.md).
 
 No final implementation decisions should be considered approved until they have been explicitly evaluated and documented.
 
-Accepted designs (not implemented yet):
+Accepted designs:
 
 - [0001 — Agent Coordination Model](docs/design/0001-coordination-model.md)
 - [0002 — Scope of the First Version (v0.1)](docs/design/0002-v0.1-scope.md)
