@@ -78,14 +78,14 @@ To limit duplicates, task creation accepts an optional `dedup_key`, unique among
 Rules:
 
 - Locks are `shared` (read) or `exclusive` (write).
-- Keys are hierarchical, such as `repo:orbit/src/api`. A lock on a parent conflicts with locks on its children.
+- Keys are hierarchical, such as `repo:orbit/src/api`. A lock on a parent conflicts with locks on its children. Keys are compared as plain text: whoever creates them must always spell the same resource in the same way, including upper and lower case.
 - A task gets all its locks or none, in the same transaction as the claim.
 - Using an undeclared resource is rejected by the Tool Runtime.
 - A running task may request more locks, but never waits while holding others. If the request fails, the task stops at a step boundary, releases everything and is queued again with the larger set.
 
 That last rule prevents deadlock, but has a cost: other tasks may see partially finished work. Option C would remove this limitation.
 
-**Starvation:** a task needing many resources could be overtaken forever by smaller ones. After a configurable wait, it reserves its resources, and later conflicting tasks cannot start ahead of it.
+**Starvation:** a task needing many resources could be overtaken forever by smaller ones. After a configurable wait, it reserves its resources, and later conflicting tasks cannot start ahead of it. The wait starts when a worker tries to take the task and finds its resources in use, so a task for an agent type that nobody runs never reserves anything. Older reservations go first, so two tasks can never block each other.
 
 ### D3. Recovery
 
